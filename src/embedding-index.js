@@ -12,6 +12,10 @@ const DEFAULT_MAX_CHUNK_CHARS = 1600;
 const DEFAULT_SEARCH_LIMIT = 8;
 const MAX_SEARCH_LIMIT = 50;
 const AUTO_INDEX_DEBOUNCE_MS = 3000;
+const MAX_EMBEDDING_RETRIES = 6;
+const DEFAULT_RETRY_BASE_DELAY_MS = 2000;
+const MAX_RETRY_DELAY_MS = 60000;
+const RETRYABLE_HTTP_STATUSES = new Set([429, 500, 502, 503, 504]);
 
 let cache = null;
 let lock = Promise.resolve();
@@ -62,30 +66,84 @@ async function rebuildEmbeddingIndexNow(config, options = {}) {
   const signature = embeddingSignature(config);
   const force = Boolean(options.force) || index.signature !== signature;
   const files = await listMarkdownFiles(config);
-  const seen = new Set();
+  const batchSize = normalizePositiveInteger(config.embedding?.batchSize, DEFAULT_BATCH_SIZE);
+  const maxChunkChars = config.embedding?.maxChunkChars || DEFAULT_MAX_CHUNK_CHARS;
+  const nextFiles = new Map();
+  const nextChunksByPath = new Map();
+  let nextDims = force ? 0 : (index.dims || 0);
   let reusedFiles = 0, indexedFiles = 0, dirty = force;
+  let pendingFiles = [];
+  let pendingChunkCount = 0;
+
+  const flushPending = async () => {
+    if (pendingFiles.length === 0) return;
+    const allChunks = [];
+    for (const entry of pendingFiles) allChunks.push(...entry.chunks);
+    const vectors = allChunks.length > 0
+      ? await embedTexts(config, allChunks.map((chunk) => chunk.text), options)
+      : [];
+    let offset = 0;
+    const indexedAt = new Date().toISOString();
+    for (const entry of pendingFiles) {
+      const count = entry.chunks.length;
+      const stored = new Array(count);
+      for (let i = 0; i < count; i += 1) {
+        const vec = vectors[offset + i];
+        if (!nextDims && vec) nextDims = vec.length;
+        stored[i] = toStoredChunk({ ...entry.chunks[i], embedding: vec });
+      }
+      offset += count;
+      nextChunksByPath.set(entry.relativePath, stored);
+      nextFiles.set(entry.relativePath, {
+        path: entry.relativePath,
+        hash: entry.hash,
+        chunkCount: count,
+        indexedAt,
+        size: entry.stat?.size ?? -1,
+        mtimeMs: entry.stat?.mtimeMs ?? -1
+      });
+      indexedFiles += 1;
+      dirty = true;
+    }
+    pendingFiles = [];
+    pendingChunkCount = 0;
+  };
 
   for (const filePath of files) {
     const relativePath = toVaultRelativePath(config, filePath);
     const stat = await statIfExists(filePath);
     if (!stat?.isFile() || stat.size > MAX_MARKDOWN_SCAN_BYTES) continue;
-    seen.add(relativePath);
     const previous = index.files.get(relativePath);
-    if (!force && previous && previous.size === stat.size && previous.mtimeMs === stat.mtimeMs) { reusedFiles += 1; continue; }
+    if (!force && previous && previous.size === stat.size && previous.mtimeMs === stat.mtimeMs) {
+      reusedFiles += 1;
+      nextFiles.set(relativePath, previous);
+      nextChunksByPath.set(relativePath, index.chunksByPath.get(relativePath) || []);
+      continue;
+    }
     const content = await fs.readFile(filePath, "utf8");
     const hash = sha256(content);
     if (!force && previous?.hash === hash) {
       reusedFiles += 1;
-      index.files.set(relativePath, { ...previous, size: stat.size, mtimeMs: stat.mtimeMs });
+      nextFiles.set(relativePath, { ...previous, size: stat.size, mtimeMs: stat.mtimeMs });
+      nextChunksByPath.set(relativePath, index.chunksByPath.get(relativePath) || []);
       dirty = true;
       continue;
     }
-    await putFile(config, index, relativePath, content, hash, stat);
-    indexedFiles += 1; dirty = true;
+    const chunks = chunkMarkdown(relativePath, content, maxChunkChars);
+    pendingFiles.push({ relativePath, hash, stat, chunks });
+    pendingChunkCount += chunks.length;
+    if (pendingChunkCount >= batchSize) {
+      await flushPending();
+    }
   }
-  for (const relativePath of [...index.files.keys()]) {
-    if (!seen.has(relativePath)) { index.files.delete(relativePath); index.chunksByPath.delete(relativePath); dirty = true; }
+  await flushPending();
+
+  for (const relativePath of index.files.keys()) {
+    if (!nextFiles.has(relativePath)) { dirty = true; break; }
   }
+  index.files = nextFiles;
+  index.chunksByPath = nextChunksByPath;
+  index.dims = nextDims;
   index.signature = signature;
   if (dirty) await saveIndex(config, index);
   let chunks = 0; for (const l of index.chunksByPath.values()) chunks += l.length;
@@ -316,32 +374,21 @@ async function embedChunks(config, chunks) {
   }));
 }
 
-async function embedTexts(config, texts) {
+async function embedTexts(config, texts, options = {}) {
   const apiKey = readEmbeddingApiKey(config);
-  const batchSize = config.embedding?.batchSize || DEFAULT_BATCH_SIZE;
+  const batchSize = normalizePositiveInteger(config.embedding?.batchSize, DEFAULT_BATCH_SIZE);
   const results = [];
 
   for (let index = 0; index < texts.length; index += batchSize) {
     const batch = texts.slice(index, index + batchSize);
-    const response = await fetch(embeddingEndpoint(config), {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify(embeddingRequestBody(config, batch))
-    });
-
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(`Embedding API failed with ${response.status}: ${text.slice(0, 500)}`);
+    const payload = await requestEmbeddingBatchWithRetry(config, apiKey, batch, options);
+    const rawData = Array.isArray(payload.data) ? payload.data : [];
+    if (rawData.length !== batch.length) {
+      throw new Error(`Embedding API returned ${rawData.length} vectors for ${batch.length} inputs`);
     }
-
-    const payload = await response.json();
-    const data = Array.isArray(payload.data) ? payload.data : [];
-    if (data.length !== batch.length) {
-      throw new Error(`Embedding API returned ${data.length} vectors for ${batch.length} inputs`);
-    }
+    const data = rawData.length > 1 && rawData.every((item) => Number.isInteger(item?.index))
+      ? rawData.slice().sort((left, right) => left.index - right.index)
+      : rawData;
     for (const item of data) {
       if (!Array.isArray(item.embedding)) {
         throw new Error("Embedding API response is missing embedding vector");
@@ -351,6 +398,69 @@ async function embedTexts(config, texts) {
   }
 
   return results;
+}
+
+async function requestEmbeddingBatchWithRetry(config, apiKey, batch, options = {}) {
+  const endpoint = embeddingEndpoint(config);
+  const body = JSON.stringify(embeddingRequestBody(config, batch));
+  const maxRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : MAX_EMBEDDING_RETRIES;
+  const baseDelayMs = Number.isFinite(options.retryBaseDelayMs) && options.retryBaseDelayMs >= 0
+    ? options.retryBaseDelayMs
+    : (Number.isFinite(config.embedding?.retryBaseDelayMs) ? config.embedding.retryBaseDelayMs : DEFAULT_RETRY_BASE_DELAY_MS);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    let response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json"
+        },
+        body
+      });
+    } catch (networkError) {
+      if (attempt >= maxRetries) throw networkError;
+      await sleep(computeRetryDelayMs(attempt, baseDelayMs));
+      continue;
+    }
+
+    if (response.ok) {
+      return response.json();
+    }
+
+    const text = await response.text();
+    if (!RETRYABLE_HTTP_STATUSES.has(response.status) || attempt >= maxRetries) {
+      throw new Error(`Embedding API failed with ${response.status}: ${text.slice(0, 500)}`);
+    }
+
+    const retryAfterMs = parseRetryAfterMs(response.headers);
+    await sleep(retryAfterMs ?? computeRetryDelayMs(attempt, baseDelayMs));
+  }
+}
+
+function parseRetryAfterMs(headers) {
+  const raw = headers?.get?.("retry-after");
+  if (!raw) return null;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.ceil(seconds * 1000), MAX_RETRY_DELAY_MS);
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(Math.max(0, dateMs - Date.now()), MAX_RETRY_DELAY_MS);
+  }
+  return null;
+}
+
+function computeRetryDelayMs(attempt, baseDelayMs) {
+  const exp = Math.min(baseDelayMs * (2 ** attempt), MAX_RETRY_DELAY_MS);
+  const jitter = exp * (0.85 + Math.random() * 0.3);
+  return Math.min(Math.round(jitter), MAX_RETRY_DELAY_MS);
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function embeddingRequestBody(config, input) {

@@ -319,6 +319,59 @@ test("embedding index cleans up stale temporary files", async () => {
   }
 });
 
+test("embedding index batches chunks across multiple files and retries on HTTP 429", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "vault-embedding-index-"));
+  const config = testConfig(root);
+  config.embedding.batchSize = 8;
+  config.embedding.retryBaseDelayMs = 5;
+  await fs.mkdir(path.join(root, "vault", "Ideas"), { recursive: true });
+  await fs.writeFile(path.join(root, "vault", "Ideas", "a.md"), "# A\n\napple note\n", "utf8");
+  await fs.writeFile(path.join(root, "vault", "Ideas", "b.md"), "# B\n\nbanana note\n", "utf8");
+  await fs.writeFile(path.join(root, "vault", "Ideas", "c.md"), "# C\n\ncherry note\n", "utf8");
+
+  let callCount = 0;
+  let batchSizes = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (_url, options) => {
+    callCount += 1;
+    const body = JSON.parse(options.body);
+    const input = Array.isArray(body.input) ? body.input : [body.input];
+    batchSizes.push(input.length);
+    if (callCount === 1) {
+      return {
+        ok: false,
+        status: 429,
+        headers: { get: () => "0" },
+        text: async () => "Resource exhausted"
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({
+        data: input
+          .map((text, index) => ({
+            index,
+            embedding: fakeEmbedding(text)
+          }))
+          .reverse()
+      })
+    };
+  };
+
+  try {
+    const rebuilt = await rebuildEmbeddingIndex(config);
+    assert.equal(rebuilt.files, 3);
+    assert.equal(rebuilt.chunks, 3);
+    assert.equal(callCount, 2);
+    assert.deepEqual(batchSizes, [3, 3]);
+
+    const search = await searchEmbeddingIndex(config, { query: "banana", limit: 1 });
+    assert.equal(search.results[0].path, "Ideas/b.md");
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
 function testConfig(root) {
   return {
     vaultRoot: path.join(root, "vault"),

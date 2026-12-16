@@ -350,26 +350,24 @@ async function callAiModel(config, messages) {
 }
 
 async function callChatCompletionsModel(config, messages, apiKey) {
-  const response = await fetch(`${String(config.ai.baseUrl).replace(/\/+$/g, "")}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey}`,
-      "Content-Type": "application/json"
+  const payload = await fetchAiJsonWithRetry(
+    `${String(config.ai.baseUrl).replace(/\/+$/g, "")}/chat/completions`,
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: config.ai.model,
+        messages,
+        temperature: config.ai.temperature ?? 0.2,
+        max_tokens: config.ai.maxOutputTokens || 1600
+      })
     },
-    body: JSON.stringify({
-      model: config.ai.model,
-      messages,
-      temperature: config.ai.temperature ?? 0.2,
-      max_tokens: config.ai.maxOutputTokens || 1600
-    })
-  });
+    config
+  );
 
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`AI API failed with ${response.status}: ${text.slice(0, 500)}`);
-  }
-
-  const payload = await response.json();
   const content = payload.choices?.[0]?.message?.content;
   if (!content || typeof content !== "string") {
     throw new Error("AI API response is missing message content");
@@ -378,37 +376,67 @@ async function callChatCompletionsModel(config, messages, apiKey) {
 }
 
 async function callResponsesModel(config, messages, apiKey) {
-  const response = await fetch(`${String(config.ai.baseUrl).replace(/\/+$/g, "")}/responses`, {
-    method: "POST",
-    headers: {
-      "Authorization": `Bearer ${apiKey}`,
-      "Content-Type": "application/json"
+  const payload = await fetchAiJsonWithRetry(
+    `${String(config.ai.baseUrl).replace(/\/+$/g, "")}/responses`,
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model: config.ai.model,
+        instructions: messages.find((message) => message.role === "system")?.content || "",
+        input: messages
+          .filter((message) => message.role !== "system")
+          .map((message) => ({
+            role: message.role === "assistant" ? "assistant" : "user",
+            content: message.content
+          })),
+        max_output_tokens: config.ai.maxOutputTokens || 1600,
+        store: false
+      })
     },
-    body: JSON.stringify({
-      model: config.ai.model,
-      instructions: messages.find((message) => message.role === "system")?.content || "",
-      input: messages
-        .filter((message) => message.role !== "system")
-        .map((message) => ({
-          role: message.role === "assistant" ? "assistant" : "user",
-          content: message.content
-        })),
-      max_output_tokens: config.ai.maxOutputTokens || 1600,
-      store: false
-    })
-  });
+    config
+  );
 
-  if (!response.ok) {
-    const text = await response.text();
-    throw new Error(`AI API failed with ${response.status}: ${text.slice(0, 500)}`);
-  }
-
-  const payload = await response.json();
   const content = extractResponsesText(payload);
   if (!content) {
     throw new Error("AI API response is missing output text");
   }
   return content.trim();
+}
+
+async function fetchAiJsonWithRetry(url, init, config) {
+  const maxRetries = Number.isInteger(config.ai?.maxRetries) ? config.ai.maxRetries : 4;
+  const baseDelayMs = Number.isFinite(config.ai?.retryBaseDelayMs) ? config.ai.retryBaseDelayMs : 2000;
+  const retryable = new Set([429, 500, 502, 503, 504]);
+
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    let response;
+    try {
+      response = await fetch(url, init);
+    } catch (networkError) {
+      if (attempt >= maxRetries) throw networkError;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(baseDelayMs * (2 ** attempt), 60000)));
+      continue;
+    }
+
+    if (response.ok) {
+      return response.json();
+    }
+
+    const text = await response.text();
+    if (!retryable.has(response.status) || attempt >= maxRetries) {
+      throw new Error(`AI API failed with ${response.status}: ${text.slice(0, 500)}`);
+    }
+
+    const retryAfter = Number(response.headers?.get?.("retry-after"));
+    const delayMs = Number.isFinite(retryAfter) && retryAfter >= 0
+      ? Math.min(Math.ceil(retryAfter * 1000), 60000)
+      : Math.min(Math.round(baseDelayMs * (2 ** attempt) * (0.85 + Math.random() * 0.3)), 60000);
+    await new Promise((resolve) => setTimeout(resolve, delayMs));
+  }
 }
 
 function extractResponsesText(payload) {

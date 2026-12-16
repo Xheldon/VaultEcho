@@ -5,6 +5,16 @@ All notable changes to VaultEcho will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.27] - 2026-12-16
+
+### Fixed
+
+- **Cross-file embedding batching & rate-limit resilience (`429` / `5xx`)**:
+  - `rebuildEmbeddingIndex` now packs chunks across files up to `batchSize` per `/embeddings` request instead of sending one request per file, cutting HTTP calls by ~7x on large vaults while keeping peak memory bounded to a single batch.
+  - Added exponential backoff with jitter and `Retry-After` header support on transient `429` / `500` / `502` / `503` / `504` responses and network errors for both embedding requests and Review Task AI model calls.
+  - Full rebuilds now stage into clean maps before swapping into the in-memory index cache so an aborted provider migration never leaves mixed-signature vectors in memory.
+  - Sorted batched embedding responses by `index` when present to preserve vector alignment.
+
 ## [0.2.26] - 2024-10-08
 
 ### Fixed
